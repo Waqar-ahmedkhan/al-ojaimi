@@ -1,0 +1,286 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Portfolio {
+  id          String    @id @default(cuid())
+  name        String
+  manager     String
+  currency    String    @default("SAR")
+  description String    @default("")
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  programs    Program[]
+}
+
+model Program {
+  id          String    @id @default(cuid())
+  portfolioId String
+  portfolio   Portfolio @relation(fields: [portfolioId], references: [id])
+  code        String    // S/S | UG | OHTL
+  name        String
+  description String    @default("")
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  projects    Project[]
+}
+
+model Project {
+  id                   String              @id @default(cuid())
+  programId            String
+  program              Program             @relation(fields: [programId], references: [id])
+  contractNo           String              @unique
+  p6ProjId             String              @default("")
+  name                 String
+  projectType          String              @default("115/13.8kV Substation")
+  pmName               String              @default("Eng. Safdar Khan")
+  peName               String              @default("Assigned Project Engineer")
+  summary              String              @default("")
+  hasP6Schedule        Boolean             @default(false)
+  p6SourceFormat       String              @default("EXCEL_ONLY") // XER | PMXML | EXCEL_ONLY
+  dataDate             String              @default("")
+  planStart            String              @default("")
+  baselineFinish       String              @default("")
+  forecastFinish       String              @default("")
+  projectValue         Float               @default(0)
+  budgetBac            Float               @default(0)
+  earnedValue          Float               @default(0)
+  plannedValue         Float               @default(0)
+  actualCost           Float               @default(0)
+  invoicedAmount       Float               @default(0)
+  invoicedPct          Float               @default(0)
+  lastInvoiceDate      String              @default("—")
+  requiredPayments     Float               @default(0)
+  overallProgressPct   Float               @default(0)
+  plannedProgressPct   Float               @default(0)
+  spi                  Float               @default(1)
+  cpi                  Float               @default(1)
+  floatJustified       Int                 @default(0)
+  floatNotJustified    Int                 @default(0)
+  floatTotal           Int                 @default(0)
+  remainDurationDays   Int                 @default(0)
+  engPct               Float               @default(0)
+  procPct              Float               @default(0)
+  constPct             Float               @default(0)
+  commPct              Float               @default(0)
+  totalActivities      Int                 @default(0)
+  completeActivities   Int                 @default(0)
+  activeActivities     Int                 @default(0)
+  notStartedActivities Int                 @default(0)
+  criticalActivities   Int                 @default(0)
+  milestoneCount       Int                 @default(0)
+  statusRag            String              @default("GREEN") // GREEN | AMBER | RED
+  tccDate              String              @default("")
+  pacDate              String              @default("")
+  facDate              String              @default("")
+  archivedAt           DateTime?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+  baselines            Baseline[]
+  wbsNodes             WbsNode[]
+  activities           P6Activity[]
+  sCurvePoints         SCurvePoint[]
+  engineeringDocs      EngineeringDoc[]
+  procurementItems     ProcurementItem[]
+  commissioningTests   CommissioningTest[]
+  risks                RiskItem[]
+  commentaries         PmCommentary[]
+  syncRuns             SyncRun[]
+}
+
+model Baseline {
+  id           String   @id @default(cuid())
+  projectId    String
+  project      Project  @relation(fields: [projectId], references: [id])
+  label        String   // Primary (B1) | Secondary (B2)
+  p6BaseProjId String   @default("")
+  dataDate     String   @default("")
+  planStart    String   @default("")
+  finishDate   String   @default("")
+  totalBudget  Float    @default(0)
+  isPrimary    Boolean  @default(true)
+  createdAt    DateTime @default(now())
+}
+
+model WbsNode {
+  id            String  @id @default(cuid())
+  projectId     String
+  project       Project @relation(fields: [projectId], references: [id])
+  p6WbsId       String  @default("")
+  parentWbsId   String  @default("")
+  code          String  @default("")
+  name          String
+  depth         Int     @default(1)
+  plannedPct    Float   @default(0)
+  actualPct     Float   @default(0)
+  budget        Float   @default(0)
+  earned        Float   @default(0)
+  activityCount Int     @default(0)
+  criticalCount Int     @default(0)
+}
+
+model P6Activity {
+  id                 String  @id @default(cuid())
+  projectId          String
+  project            Project @relation(fields: [projectId], references: [id])
+  p6TaskId           String  @default("")
+  taskCode           String
+  taskName           String
+  wbsName            String  @default("")
+  taskType           String  @default("TT_Task")
+  statusCode         String  @default("TK_NotStart")
+  physCompletePct    Float   @default(0)
+  plannedStart       String  @default("")
+  plannedFinish      String  @default("")
+  actualStart        String  @default("")
+  actualFinish       String  @default("")
+  remainDurationDays Int     @default(0)
+  totalFloatDays     Int     @default(0)
+  targetCost         Float   @default(0)
+  remainCost         Float   @default(0)
+  isCritical         Boolean @default(false)
+  isMilestone        Boolean @default(false)
+  milestoneCategory  String  @default("") // TCC | PAC | FAC | FAT | GENERAL
+}
+
+model SCurvePoint {
+  id            String  @id @default(cuid())
+  projectId     String
+  project       Project @relation(fields: [projectId], references: [id])
+  baselineLabel String  @default("Primary (B1)")
+  period        String  // YYYY-MM or YYYY-MM-DD
+  periodType    String  @default("MONTHLY") // MONTHLY | WEEKLY
+  pv            Float   @default(0)
+  ev            Float?
+  ac            Float?
+  plannedPeriod Float   @default(0)
+  actualPeriod  Float   @default(0)
+  sortOrder     Int     @default(0)
+}
+
+model EngineeringDoc {
+  id          String    @id @default(cuid())
+  projectId   String
+  project     Project   @relation(fields: [projectId], references: [id])
+  docCode     String
+  title       String
+  discipline  String    @default("Protection & Control")
+  revision    String    @default("Rev A")
+  status      String    @default("IN_REVIEW") // APPROVED | IN_REVIEW | SUBMITTED | OVERDUE
+  plannedDate String    @default("")
+  actualDate  String    @default("")
+  owner       String    @default("Lead Protection Eng.")
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+model ProcurementItem {
+  id           String    @id @default(cuid())
+  projectId    String
+  project      Project   @relation(fields: [projectId], references: [id])
+  itemCode     String
+  name         String
+  vendor       String    @default("Approved SEC Vendor")
+  category     String    @default("Switchgear")
+  status       String    @default("MANUFACTURING") // DELIVERED | FAT_PASSED | MANUFACTURING | DELAYED | PO_ISSUED
+  fatDate      String    @default("")
+  deliveryDate String    @default("")
+  forecastDate String    @default("")
+  varianceDays Int       @default(0)
+  costSar      Float     @default(0)
+  archivedAt   DateTime?
+  createdAt    DateTime  @default(now())
+}
+
+model CommissioningTest {
+  id          String    @id @default(cuid())
+  projectId   String
+  project     Project   @relation(fields: [projectId], references: [id])
+  testCode    String
+  title       String
+  systemName  String    @default("115/13.8kV GIS")
+  milestoneTag String   @default("SAT") // TCC | PAC | FAC | SAT
+  status      String    @default("PENDING") // PASSED | IN_PROGRESS | PENDING | FAILED
+  plannedDate String    @default("")
+  actualDate  String    @default("")
+  engineer    String    @default("Testing & Commissioning Lead")
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+model RiskItem {
+  id          String    @id @default(cuid())
+  projectId   String
+  project     Project   @relation(fields: [projectId], references: [id])
+  title       String
+  category    String    @default("Schedule") // Schedule | Commercial | Procurement | Engineering | Site
+  severity    String    @default("HIGH")     // CRITICAL | HIGH | MEDIUM | LOW
+  probability String    @default("High")
+  impact      String    @default("Schedule Slip")
+  owner       String    @default("Project Manager")
+  mitigation  String    @default("")
+  status      String    @default("OPEN")     // OPEN | MITIGATING | CLOSED
+  isAutoAlert Boolean   @default(false)
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+model PmCommentary {
+  id                String   @id @default(cuid())
+  projectId         String
+  project           Project  @relation(fields: [projectId], references: [id])
+  authorName        String
+  authorRole        String
+  dataDate          String   @default("")
+  delayNotes        String
+  recoveryPlan      String   @default("")
+  floatJustification String  @default("")
+  createdAt         DateTime @default(now())
+}
+
+model SyncRun {
+  id            String   @id @default(cuid())
+  projectId     String?
+  project       Project? @relation(fields: [projectId], references: [id])
+  fileName      String
+  sourceType    String   // API | DB | XER | PMXML | ZIP | XLSX
+  fileSha256    String   @default("")
+  status        String   @default("SUCCESS") // SUCCESS | WARNING | FAILED
+  recordsParsed Int      @default(0)
+  warningsJson  String   @default("[]")
+  summary       String   @default("")
+  createdAt     DateTime @default(now())
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorName  String
+  actorRole  String
+  action     String   // CREATE | UPDATE | ARCHIVE | RESTORE | IMPORT | SYNC | EXPORT | COMMENT | ROLE_SWITCH
+  entityType String
+  entityId   String   @default("")
+  details    String   @default("")
+  createdAt  DateTime @default(now())
+}
+
+model AppSetting {
+  id                String   @id @default("default")
+  p6Mode            String   @default("FILE_IMPORT") // EPPM_API | READONLY_DB | FILE_IMPORT
+  p6Endpoint        String   @default("https://p6-eppm.alojaimi.local/p6ws/services")
+  syncSchedule      String   @default("HOURLY")
+  currency          String   @default("SAR")
+  spiAmberThreshold Float    @default(0.95)
+  spiRedThreshold   Float    @default(0.90)
+  cpiAmberThreshold Float    @default(0.95)
+  cpiRedThreshold   Float    @default(0.90)
+  evmBasis          String   @default("BUDGET_BAC") // BUDGET_BAC | SCHEDULE_C
+  lastSyncAt        DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
