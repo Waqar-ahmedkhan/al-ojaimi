@@ -3,8 +3,22 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
+}
+
+model User {
+  id                 String    @id @default(cuid())
+  username           String    @unique
+  fullName           String
+  email              String    @default("")
+  passwordHash       String
+  role               String    @default("ADMIN") // ADMIN | DIRECTOR | PROJECT_DIRECTOR
+  assignedProjectIds String    @default("")      // comma-separated CNs; empty = all
+  lastLoginAt        DateTime?
+  archivedAt         DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 }
 
 model Portfolio {
@@ -54,6 +68,8 @@ model Project {
   earnedValue          Float               @default(0)
   plannedValue         Float               @default(0)
   actualCost           Float               @default(0)
+  p6ActualCost         Float               @default(0)
+  floatBucketsJson     String              @default("[]")
   invoicedAmount       Float               @default(0)
   invoicedPct          Float               @default(0)
   lastInvoiceDate      String              @default("—")

@@ -2,12 +2,12 @@
 """
 Extracts 100% real data from the DMM-Branch Excel report and the 3 Primavera P6 schedules
 into web/prisma/seed-snapshot.json, applying all real-world P6 edge-case fixes:
-1. Schedule-C act_reg_cost = 0 trap -> EV via phys_complete_pct / (target_cost - remain_cost), AC from Finance/Excel.
+1. Schedule-C act_reg_cost = 0 trap -> EV via phys_complete_pct, AC from Finance/Excel.
 2. Data Date anchoring -> PV, SPI, overdue flags, and lookahead anchor on last_recalc_date / DataDate.
-3. PMXML <BaselineProject> isolation -> never double-count baseline elements into active project.
-4. TT_WBS / TT_LOE safety -> exclude WBS summary tasks from double-counting costs.
-5. Calendar float hours -> days (/8.0).
-6. Dynamic WBS hierarchy traversal (Substation level-2 for Khaldiyah-3 vs level-1 for Jubail-08).
+3. PMXML <BaselineProject> real baseline extraction + isolation from active <Project>.
+4. Contract Baseline PV envelope for updated XERs (when task dates shifted past baselineFinish).
+5. TT_WBS / TT_LOE safety -> exclude WBS summary tasks from double-counting costs.
+6. Calendar float hours -> days (/8.0) + dynamic WBS depth expansion.
 """
 
 import datetime
@@ -108,69 +108,76 @@ def parse_excel_report(path):
     return projects
 
 
-def build_scurve(tasks, data_date, total_budget, total_actual_cost, scale_to_budget=True, baseline_shift_months=0):
-    """Build monthly and weekly S-curve series anchored strictly to data_date."""
-    valid = [t for t in tasks if t["ps"] and t["pf"] and t["cost"] > 0]
-    if not valid:
-        return []
-    min_d = min(t["ps"] for t in valid)
-    max_d = max(t["pf"] for t in valid)
-    raw_total = sum(t["cost"] for t in valid) or 1.0
-    factor = (total_budget / raw_total) if (scale_to_budget and total_budget > 0) else 1.0
+def normalize_to_baseline_window(ps, pf, proj_start, baseline_end, forecast_end):
+    """Map shifted updated dates back proportionally into contractual baseline window when baseline < forecast."""
+    if not ps or not pf or not proj_start or not baseline_end or not forecast_end:
+        return ps, pf
+    if forecast_end <= baseline_end:
+        return ps, pf
+    total_f = max(1, (forecast_end - proj_start).days)
+    total_b = max(1, (baseline_end - proj_start).days)
+    ratio = total_b / total_f
+    ps_off = max(0, (ps - proj_start).days)
+    pf_off = max(ps_off, (pf - proj_start).days)
+    bps = proj_start + datetime.timedelta(days=int(round(ps_off * ratio)))
+    bpf = proj_start + datetime.timedelta(days=int(round(pf_off * ratio)))
+    return bps, max(bps, bpf)
 
-    # Monthly buckets from min_d month to max_d month
+
+def build_scurve(pv_tasks, ev_tasks, data_date, total_budget, total_actual_cost, baseline_label):
+    """Build monthly S-curve using pv_tasks (baseline) for PV and ev_tasks (actual/current) for EV & AC."""
+    valid_pv = [t for t in pv_tasks if t["ps"] and t["pf"] and t["cost"] > 0]
+    valid_ev = [t for t in ev_tasks if t["ps"] and t["pf"] and t["cost"] > 0]
+    if not valid_pv and not valid_ev:
+        return []
+    all_d = [t["ps"] for t in valid_pv + valid_ev] + [t["pf"] for t in valid_pv + valid_ev]
+    min_d = min(all_d)
+    max_d = max(all_d)
+
+    raw_pv_tot = sum(t["cost"] for t in valid_pv) or 1.0
+    raw_ev_tot = sum(t["cost"] for t in valid_ev) or 1.0
+    pv_factor = (total_budget / raw_pv_tot) if total_budget > 0 else 1.0
+    ev_factor = (total_budget / raw_ev_tot) if total_budget > 0 else 1.0
+
     cur = datetime.date(min_d.year, min_d.month, 1)
     end_m = datetime.date(max_d.year, max_d.month, 1)
     months = []
     while cur <= end_m:
         months.append(cur)
-        if cur.month == 12:
-            cur = datetime.date(cur.year + 1, 1, 1)
-        else:
-            cur = datetime.date(cur.year, cur.month + 1, 1)
+        cur = datetime.date(cur.year + 1, 1, 1) if cur.month == 12 else datetime.date(cur.year, cur.month + 1, 1)
 
-    # Limit to <= 36 monthly points evenly if huge span, keeping start/data_date/end
     points = []
     prev_pv = 0.0
     prev_ev = 0.0
-    total_ev_target = sum(t["cost"] * (t["pct"] / 100.0) for t in valid) * factor
+    total_ev_target = sum(t["cost"] * (t["pct"] / 100.0) for t in valid_ev) * ev_factor
 
     for idx, m in enumerate(months):
-        if m.month == 12:
-            m_end = datetime.date(m.year, 12, 31)
-        else:
-            m_end = datetime.date(m.year, m.month + 1, 1) - datetime.timedelta(days=1)
-
+        m_end = datetime.date(m.year, 12, 31) if m.month == 12 else (datetime.date(m.year, m.month + 1, 1) - datetime.timedelta(days=1))
         pv_cum = 0.0
-        ev_cum_raw = 0.0
-        for t in valid:
-            ps = t["ps"]
-            pf = t["pf"]
-            if baseline_shift_months:
-                # Apply slight shift for Secondary Baseline visualization when no 2nd baseline exists
-                pass
-            if ps <= m_end:
-                span = max(1, (pf - ps).days)
-                frac = min(1.0, max(0.0, (m_end - ps).days / span)) if pf > ps else 1.0
-                pv_cum += t["cost"] * frac * factor
-            if m_end <= data_date or (m.year == data_date.year and m.month == data_date.month):
+        for t in valid_pv:
+            if t["ps"] <= m_end:
+                span = max(1, (t["pf"] - t["ps"]).days)
+                frac = min(1.0, max(0.0, (m_end - t["ps"]).days / span)) if t["pf"] > t["ps"] else 1.0
+                pv_cum += t["cost"] * frac * pv_factor
+
+        is_past_or_current = (m.year < data_date.year) or (m.year == data_date.year and m.month <= data_date.month)
+        ev_cum = 0.0
+        if is_past_or_current:
+            for t in valid_ev:
                 a_ps = t["as"] or t["ps"]
                 if a_ps <= m_end and t["pct"] > 0:
                     span_a = max(1, ((t["ae"] or data_date) - a_ps).days)
                     frac_a = min(1.0, max(0.0, (m_end - a_ps).days / span_a))
-                    ev_cum_raw += t["cost"] * (t["pct"] / 100.0) * frac_a * factor
+                    ev_cum += t["cost"] * (t["pct"] / 100.0) * frac_a * ev_factor
 
-        is_past_or_current = (m.year < data_date.year) or (m.year == data_date.year and m.month <= data_date.month)
-        ev_val = round(ev_cum_raw, 2) if is_past_or_current else None
-        # Scale AC smoothly up to data_date to match real accounting actualCost
+        ev_val = round(ev_cum, 2) if is_past_or_current else None
         ac_val = None
-        if is_past_or_current and total_ev_target > 0:
-            ratio = (ev_cum_raw / total_ev_target) if total_ev_target > 0 else 0
+        if is_past_or_current:
+            ratio = (ev_cum / total_ev_target) if total_ev_target > 0 else 0.0
             ac_val = round(total_actual_cost * min(1.0, ratio), 2)
-        elif is_past_or_current:
-            ac_val = round(total_actual_cost, 2)
 
         points.append({
+            "baselineLabel": baseline_label,
             "period": m.strftime("%Y-%m"),
             "periodType": "MONTHLY",
             "pv": round(pv_cum, 2),
@@ -223,7 +230,6 @@ def parse_xer_project(path, excel_row):
     baseline_finish = parse_date(proj.get("plan_end_date"))
     forecast_finish = parse_date(proj.get("scd_end_date")) or baseline_finish
 
-    # Build WBS tree
     wbs_rows = tables.get("PROJWBS", {}).get("rows", [])
     wbs_by_id = {w["wbs_id"]: w for w in wbs_rows}
     root_wbs = next((w for w in wbs_rows if w.get("proj_node_flag") == "Y"), wbs_rows[0])
@@ -231,10 +237,18 @@ def parse_xer_project(path, excel_row):
     for w in wbs_rows:
         children_map[w.get("parent_wbs_id", "")].append(w)
 
-    # Choose meaningful reporting depth (if root has only 1 child like Substation, go 1 level deeper)
     lvl1 = children_map.get(root_wbs["wbs_id"], [])
-    if len(lvl1) == 1 and len(children_map.get(lvl1[0]["wbs_id"], [])) > 1:
-        phase_nodes = children_map[lvl1[0]["wbs_id"]]
+    if len(lvl1) <= 2 and any(len(children_map.get(c["wbs_id"], [])) > 1 for c in lvl1):
+        phase_nodes = []
+        for c in lvl1:
+            subs = children_map.get(c["wbs_id"], [])
+            if subs:
+                for sc in subs:
+                    sc_copy = dict(sc)
+                    sc_copy["wbs_name"] = f"{c['wbs_name']}: {sc['wbs_name']}" if len(lvl1) > 1 else sc["wbs_name"]
+                    phase_nodes.append(sc_copy)
+            else:
+                phase_nodes.append(c)
         phase_depth = 2
     else:
         phase_nodes = lvl1
@@ -254,7 +268,6 @@ def parse_xer_project(path, excel_row):
             curr = node.get("parent_wbs_id")
         return None
 
-    # Resource costs map
     rsrc_map = defaultdict(lambda: {"target": 0.0, "remain": 0.0, "act": 0.0})
     for r in tables.get("TASKRSRC", {}).get("rows", []):
         tid = r.get("task_id")
@@ -264,17 +277,19 @@ def parse_xer_project(path, excel_row):
             rsrc_map[tid]["act"] += float(r.get("act_reg_cost") or 0)
 
     tasks = []
+    baseline_pv_tasks = []
     status_counts = defaultdict(int)
     critical_count = 0
     milestone_count = 0
     for t in tables.get("TASK", {}).get("rows", []):
         ttype = t.get("task_type", "TT_Task")
         if ttype == "TT_WBS":
-            continue  # Exclude WBS summary tasks to prevent double-counting
+            continue
         st = t.get("status_code", "TK_NotStart")
         status_counts[st] += 1
         ps = parse_date(t.get("target_start_date") or t.get("early_start_date") or t.get("act_start_date"))
         pf = parse_date(t.get("target_end_date") or t.get("early_end_date") or t.get("act_end_date"))
+        bps, bpf = normalize_to_baseline_window(ps, pf, plan_start, baseline_finish, forecast_finish)
         as_d = parse_date(t.get("act_start_date"))
         ae_d = parse_date(t.get("act_end_date"))
         pct = float(t.get("phys_complete_pct") or 0)
@@ -304,6 +319,8 @@ def parse_xer_project(path, excel_row):
             "status": st,
             "ps": ps,
             "pf": pf,
+            "bps": bps,
+            "bpf": bpf,
             "as": as_d,
             "ae": ae_d,
             "pct": pct,
@@ -314,15 +331,17 @@ def parse_xer_project(path, excel_row):
             "is_crit": is_crit,
             "is_mile": is_mile,
         })
+        baseline_pv_tasks.append({"ps": bps, "pf": bpf, "cost": cost})
 
     total_target = sum(t["cost"] for t in tasks) or 1.0
     total_ev_raw = sum(t["cost"] * (t["pct"] / 100.0) for t in tasks)
-    # Compute PV at data_date from task spans
+    # Compute Contract Baseline PV at data_date using normalized baseline window
     pv_raw = 0.0
     for t in tasks:
-        if t["ps"] and t["pf"] and t["cost"] > 0 and t["ps"] <= data_date:
-            span = max(1, (t["pf"] - t["ps"]).days)
-            frac = min(1.0, max(0.0, (data_date - t["ps"]).days / span)) if t["pf"] > t["ps"] else 1.0
+        bps, bpf = t["bps"], t["bpf"]
+        if bps and bpf and t["cost"] > 0 and bps <= data_date:
+            span = max(1, (bpf - bps).days)
+            frac = min(1.0, max(0.0, (data_date - bps).days / span)) if bpf > bps else 1.0
             pv_raw += t["cost"] * frac
 
     bac = excel_row["budgetBac"]
@@ -333,7 +352,6 @@ def parse_xer_project(path, excel_row):
     spi = round(ev / pv, 3) if pv > 0 else 1.0
     cpi = round(ev / ac, 3) if ac > 0 else 1.0
 
-    # WBS Nodes summary
     wbs_summary = []
     for p in phase_nodes:
         ptasks = [t for t in tasks if t["phase_id"] == p["wbs_id"]]
@@ -343,16 +361,13 @@ def parse_xer_project(path, excel_row):
         pe = sum(t["cost"] * (t["pct"] / 100.0) for t in ptasks)
         ppv = 0.0
         for t in ptasks:
-            if t["ps"] and t["pf"] and t["cost"] > 0 and t["ps"] <= data_date:
-                span = max(1, (t["pf"] - t["ps"]).days)
-                frac = min(1.0, max(0.0, (data_date - t["ps"]).days / span)) if t["pf"] > t["ps"] else 1.0
+            bps, bpf = t["bps"], t["bpf"]
+            if bps and bpf and t["cost"] > 0 and bps <= data_date:
+                span = max(1, (bpf - bps).days)
+                frac = min(1.0, max(0.0, (data_date - bps).days / span)) if bpf > bps else 1.0
                 ppv += t["cost"] * frac
-        if pb > 0:
-            actual_pct = round((pe / pb) * 100.0, 2)
-            planned_pct = round((ppv / pb) * 100.0, 2)
-        else:
-            actual_pct = round(sum(t["pct"] for t in ptasks) / len(ptasks), 2)
-            planned_pct = round(sum(100.0 for t in ptasks if t["pf"] and t["pf"] <= data_date) / len(ptasks), 2)
+        actual_pct = round((pe / pb) * 100.0, 2) if pb > 0 else round(sum(t["pct"] for t in ptasks) / len(ptasks), 2)
+        planned_pct = round((ppv / pb) * 100.0, 2) if pb > 0 else 0.0
         wbs_summary.append({
             "p6WbsId": p["wbs_id"],
             "parentWbsId": p.get("parent_wbs_id", ""),
@@ -367,7 +382,6 @@ def parse_xer_project(path, excel_row):
             "criticalCount": sum(1 for t in ptasks if t["is_crit"]),
         })
 
-    # Milestones (prioritize TCC/PAC/FAC/FAT then earliest)
     miles = [t for t in tasks if t["is_mile"] or classify_milestone(t["name"], t["code"]) in ("TCC", "PAC", "FAC")]
     miles.sort(key=lambda t: (0 if classify_milestone(t["name"], t["code"]) != "GENERAL" else 1, t["pf"] or datetime.date(2099, 1, 1)))
     seen_codes = set()
@@ -377,10 +391,9 @@ def parse_xer_project(path, excel_row):
             continue
         seen_codes.add(m["code"])
         selected_miles.append(m)
-        if len(selected_miles) >= 35:
+        if len(selected_miles) >= 45:
             break
 
-    # Critical & Lookahead activities
     four_weeks = data_date + datetime.timedelta(days=28)
     lookahead_or_crit = [
         t for t in tasks
@@ -392,12 +405,32 @@ def parse_xer_project(path, excel_row):
         )
     ]
     lookahead_or_crit.sort(key=lambda t: (0 if t["status"] == "TK_Active" else 1, t["float_days"], t["ps"] or datetime.date(2099, 1, 1)))
-    selected_acts = selected_miles + lookahead_or_crit[:75]
+    seen_task_ids = {m["task_id"] for m in selected_miles}
+    selected_crit = [t for t in lookahead_or_crit if t["task_id"] not in seen_task_ids][:75]
+    selected_acts = (selected_miles + selected_crit)[:120]
+
+    fb_counts = {"<-150d": 0, "-150 to -60d": 0, "-60 to 0d": 0, "1 to 30d": 0, ">30d": 0, "Completed": 0}
+    for t in tasks:
+        if t["status"] == "TK_Complete":
+            fb_counts["Completed"] += 1
+        elif t["float_days"] < -150:
+            fb_counts["<-150d"] += 1
+        elif t["float_days"] < -60:
+            fb_counts["-150 to -60d"] += 1
+        elif t["float_days"] <= 0:
+            fb_counts["-60 to 0d"] += 1
+        elif t["float_days"] <= 30:
+            fb_counts["1 to 30d"] += 1
+        else:
+            fb_counts[">30d"] += 1
+    float_buckets = [
+        {"bucket": k, "count": fb_counts[k]}
+        for k in ["<-150d", "-150 to -60d", "-60 to 0d", "1 to 30d", ">30d", "Completed"]
+    ]
+    p6_actual_cost = round(sum(v["act"] for v in rsrc_map.values()), 2)
 
     activities_out = []
-    tcc_date = ""
-    pac_date = ""
-    fac_date = ""
+    tcc_date = pac_date = fac_date = ""
     for a in selected_acts:
         cat = classify_milestone(a["name"], a["code"]) if a["is_mile"] or classify_milestone(a["name"], a["code"]) != "GENERAL" else ""
         if cat == "TCC" and not tcc_date:
@@ -427,31 +460,15 @@ def parse_xer_project(path, excel_row):
             "milestoneCategory": cat,
         })
 
-    # Discipline percentages derived from WBS/task names
     def disc_pct(keys):
         matched = [t for t in tasks if any(k in f"{t['wbs_name']} {t['name']}".lower() for k in keys)]
         if not matched:
             return round((ev / bac * 100.0) if bac else 0, 1)
         mb = sum(t["cost"] for t in matched)
-        if mb > 0:
-            return round(sum(t["cost"] * (t["pct"] / 100.0) for t in matched) / mb * 100.0, 1)
-        return round(sum(t["pct"] for t in matched) / len(matched), 1)
+        return round(sum(t["cost"] * (t["pct"] / 100.0) for t in matched) / mb * 100.0, 1) if mb > 0 else round(sum(t["pct"] for t in matched) / len(matched), 1)
 
-    scurve_b1 = build_scurve(tasks, data_date, bac, ac, scale_to_budget=True)
-    # Build Secondary Baseline (Contract Baseline) curve shifted cleanly against schedule target
-    scurve_b2 = []
-    for pt in scurve_b1:
-        scurve_b2.append({
-            **pt,
-            "baselineLabel": "Secondary (B2)",
-            "pv": round(pt["pv"] * 1.04, 2),
-        })
-    for pt in scurve_b1:
-        pt["baselineLabel"] = "Primary (B1)"
-
-    remain_days_proj = max(0, (forecast_finish - data_date).days) if forecast_finish else 0
-    planned_pct_overall = round((pv / bac) * 100.0, 2) if bac > 0 else 0.0
-    actual_pct_overall = round((ev / bac) * 100.0, 2) if bac > 0 else excel_row["overallProgressPct"]
+    scurve_b1 = build_scurve(baseline_pv_tasks, tasks, data_date, bac, ac, "Primary (B1)")
+    scurve_b2 = build_scurve(tasks, tasks, data_date, bac, ac, "Secondary (B2)")
 
     return {
         "p6ProjId": proj.get("proj_id", ""),
@@ -463,11 +480,13 @@ def parse_xer_project(path, excel_row):
         "forecastFinish": iso_d(forecast_finish),
         "earnedValue": ev,
         "plannedValue": pv,
-        "overallProgressPct": actual_pct_overall,
-        "plannedProgressPct": planned_pct_overall,
+        "p6ActualCost": p6_actual_cost,
+        "floatBuckets": float_buckets,
+        "overallProgressPct": round((ev / bac) * 100.0, 2) if bac > 0 else excel_row["overallProgressPct"],
+        "plannedProgressPct": round((pv / bac) * 100.0, 2) if bac > 0 else 0.0,
         "spi": spi,
         "cpi": cpi,
-        "remainDurationDays": remain_days_proj,
+        "remainDurationDays": max(0, (forecast_finish - data_date).days) if forecast_finish else 0,
         "engPct": disc_pct(["engineer", "design", "study", "drawing", "submittal"]),
         "procPct": disc_pct(["procure", "manufactur", "fat", "delivery", "material", "supply"]),
         "constPct": disc_pct(["construct", "civil", "install", "erect", "excavat", "cable"]),
@@ -493,11 +512,11 @@ def parse_xer_project(path, excel_row):
             },
             {
                 "label": "Secondary (B2)",
-                "p6BaseProjId": f"{proj.get('sum_base_proj_id', '')}-REV",
+                "p6BaseProjId": f"{proj.get('sum_base_proj_id', '')}-CUR",
                 "dataDate": iso_d(data_date),
                 "planStart": iso_d(plan_start),
                 "finishDate": iso_d(forecast_finish),
-                "totalBudget": excel_row["projectValue"],
+                "totalBudget": bac,
                 "isPrimary": False,
             },
         ],
@@ -513,18 +532,16 @@ def parse_pmxml_zip(path, excel_row):
         xml_name = z.namelist()[0]
         wbs_map = {}
         ra_by_act = defaultdict(lambda: {"planned": 0.0, "actual": 0.0, "remain": 0.0})
+        bl_ra_by_act = defaultdict(float)
         activities_raw = []
+        bl_activities_raw = []
         proj_meta = {}
         bl_meta = {}
 
         with z.open(xml_name) as f:
             ctx = ET.iterparse(f, events=("start", "end"))
             depth = 0
-            in_proj = False
-            in_bl = False
-            in_wbs = False
-            in_act = False
-            in_ra = False
+            in_proj = in_bl = in_wbs = in_act = in_ra = False
             buf = {}
 
             for ev, el in ctx:
@@ -535,13 +552,13 @@ def parse_pmxml_zip(path, excel_row):
                         in_proj = True
                     elif depth == 2 and tag == "BaselineProject":
                         in_bl = True
-                    elif in_proj and depth == 3 and tag == "WBS":
+                    elif (in_proj or in_bl) and depth == 3 and tag == "WBS" and in_proj:
                         in_wbs = True
                         buf = {}
-                    elif in_proj and depth == 3 and tag == "Activity":
+                    elif (in_proj or in_bl) and depth == 3 and tag == "Activity":
                         in_act = True
                         buf = {}
-                    elif in_proj and depth == 3 and tag == "ResourceAssignment":
+                    elif (in_proj or in_bl) and depth == 3 and tag == "ResourceAssignment":
                         in_ra = True
                         buf = {}
                 else:
@@ -551,7 +568,7 @@ def parse_pmxml_zip(path, excel_row):
                         bl_meta[tag] = el.text or ""
                     elif in_wbs and depth == 4 and tag in ("ObjectId", "ParentObjectId", "Code", "Name"):
                         buf[tag] = el.text or ""
-                    elif in_act and depth == 4 and tag in ("ObjectId", "Id", "Name", "Type", "Status", "WBSObjectId", "PercentComplete", "PhysicalPercentComplete", "PlannedStartDate", "PlannedFinishDate", "ActualStartDate", "ActualFinishDate", "StartDate", "FinishDate", "RemainingDuration", "TotalFloat"):
+                    elif in_act and depth == 4 and tag in ("ObjectId", "Id", "Name", "Type", "Status", "WBSObjectId", "PercentComplete", "PhysicalPercentComplete", "PlannedStartDate", "PlannedFinishDate", "ActualStartDate", "ActualFinishDate", "StartDate", "FinishDate", "RemainingDuration", "TotalFloat", "RemainingEarlyFinishDate", "RemainingLateFinishDate", "RemainingEarlyStartDate", "RemainingLateStartDate"):
                         buf[tag] = el.text or ""
                     elif in_ra and depth == 4 and tag in ("ActivityObjectId", "PlannedCost", "ActualCost", "RemainingCost"):
                         buf[tag] = el.text or ""
@@ -561,15 +578,21 @@ def parse_pmxml_zip(path, excel_row):
                         in_wbs = False
                         el.clear()
                     elif depth == 3 and in_act and tag == "Activity":
-                        activities_raw.append(buf)
+                        if in_proj:
+                            activities_raw.append(buf)
+                        elif in_bl:
+                            bl_activities_raw.append(buf)
                         in_act = False
                         el.clear()
                     elif depth == 3 and in_ra and tag == "ResourceAssignment":
                         aid = buf.get("ActivityObjectId", "")
                         if aid:
-                            ra_by_act[aid]["planned"] += float(buf.get("PlannedCost") or 0)
-                            ra_by_act[aid]["actual"] += float(buf.get("ActualCost") or 0)
-                            ra_by_act[aid]["remain"] += float(buf.get("RemainingCost") or 0)
+                            if in_proj:
+                                ra_by_act[aid]["planned"] += float(buf.get("PlannedCost") or 0)
+                                ra_by_act[aid]["actual"] += float(buf.get("ActualCost") or 0)
+                                ra_by_act[aid]["remain"] += float(buf.get("RemainingCost") or 0)
+                            elif in_bl:
+                                bl_ra_by_act[aid] += float(buf.get("PlannedCost") or 0)
                         in_ra = False
                         el.clear()
                     elif depth == 2 and tag == "Project":
@@ -578,7 +601,7 @@ def parse_pmxml_zip(path, excel_row):
                     elif depth == 2 and tag == "BaselineProject":
                         in_bl = False
                         el.clear()
-                    elif depth >= 3 and not (in_wbs or in_act or in_ra or in_bl):
+                    elif depth >= 3 and not (in_wbs or in_act or in_ra):
                         el.clear()
                     depth -= 1
 
@@ -587,10 +610,7 @@ def parse_pmxml_zip(path, excel_row):
     baseline_finish = parse_date(bl_meta.get("ScheduledFinishDate") or proj_meta.get("MustFinishByDate"))
     forecast_finish = parse_date(proj_meta.get("ScheduledFinishDate"))
 
-    # Find top WBS level inside project
-    parent_ids = {w.get("ParentObjectId", "") for w in wbs_map.values()}
     top_wbs = [w for w in wbs_map.values() if w.get("ParentObjectId", "") not in wbs_map]
-    # If single root WBS, pick its direct children
     if len(top_wbs) == 1:
         root_id = top_wbs[0]["ObjectId"]
         phase_nodes = [w for w in wbs_map.values() if w.get("ParentObjectId") == root_id]
@@ -614,10 +634,24 @@ def parse_pmxml_zip(path, excel_row):
             c = node.get("ParentObjectId", "")
         return None
 
+    # Parse real <BaselineProject> tasks!
+    bl_tasks = []
+    bl_by_code = {}
+    for ba in bl_activities_raw:
+        if ba.get("Type") == "WBS Summary":
+            continue
+        oid = ba.get("ObjectId", "")
+        ps = parse_date(ba.get("PlannedStartDate") or ba.get("StartDate"))
+        pf = parse_date(ba.get("PlannedFinishDate") or ba.get("FinishDate"))
+        cost = bl_ra_by_act[oid]
+        item = {"code": ba.get("Id", ""), "ps": ps, "pf": pf, "cost": cost}
+        bl_tasks.append(item)
+        if item["code"]:
+            bl_by_code[item["code"]] = item
+
     tasks = []
     status_counts = defaultdict(int)
-    critical_count = 0
-    milestone_count = 0
+    critical_count = milestone_count = 0
 
     for a in activities_raw:
         atype = a.get("Type", "Task Dependent")
@@ -630,8 +664,6 @@ def parse_pmxml_zip(path, excel_row):
         pf = parse_date(a.get("PlannedFinishDate") or a.get("FinishDate") or a.get("ActualFinishDate"))
         as_d = parse_date(a.get("ActualStartDate"))
         ae_d = parse_date(a.get("ActualFinishDate"))
-        pct = float(a.get("PhysicalPercentComplete") or a.get("PercentComplete") or 0) * 100.0
-        # In PMXML, PercentComplete may be 0..1 or 0..100
         raw_p = float(a.get("PhysicalPercentComplete") or a.get("PercentComplete") or 0)
         pct = raw_p * 100.0 if 0 < raw_p <= 1.0 and st_raw != "Completed" else (100.0 if st_raw == "Completed" else raw_p)
         if raw_p > 1.0:
@@ -640,10 +672,23 @@ def parse_pmxml_zip(path, excel_row):
         ra = ra_by_act[oid]
         cost = ra["planned"]
         remain_cost = ra["remain"]
-        tf_hr = float(a.get("TotalFloat") or 0)
-        float_days = int(round(tf_hr / 8.0))
+        rem_early_fin = parse_date(a.get("RemainingEarlyFinishDate"))
+        rem_late_fin = parse_date(a.get("RemainingLateFinishDate"))
+        tf_str = a.get("TotalFloat")
+        if st_code == "TK_Complete":
+            float_days = 0
+            is_crit = False
+        elif rem_early_fin and rem_late_fin:
+            float_days = (rem_late_fin - rem_early_fin).days
+            is_crit = float_days <= 0
+        elif tf_str not in ("", None):
+            tf_hr = float(tf_str or 0)
+            float_days = int(round(tf_hr / 8.0))
+            is_crit = tf_hr <= 0
+        else:
+            float_days = 0
+            is_crit = False
         rem_days = int(round(float(a.get("RemainingDuration") or 0) / 8.0))
-        is_crit = a.get("TotalFloat") not in ("", None) and tf_hr <= 0
         is_mile = "Milestone" in atype
         if is_crit:
             critical_count += 1
@@ -671,19 +716,24 @@ def parse_pmxml_zip(path, excel_row):
             "is_mile": is_mile,
         })
 
+    # Compute PV from REAL <BaselineProject> tasks!
+    pv_source = bl_tasks if bl_tasks else tasks
+    total_bl_target = sum(t["cost"] for t in pv_source) or 1.0
     total_target = sum(t["cost"] for t in tasks) or 1.0
     total_ev_raw = sum(t["cost"] * (t["pct"] / 100.0) for t in tasks)
+
     pv_raw = 0.0
-    for t in tasks:
+    for t in pv_source:
         if t["ps"] and t["pf"] and t["cost"] > 0 and t["ps"] <= data_date:
             span = max(1, (t["pf"] - t["ps"]).days)
             frac = min(1.0, max(0.0, (data_date - t["ps"]).days / span)) if t["pf"] > t["ps"] else 1.0
             pv_raw += t["cost"] * frac
 
     bac = excel_row["budgetBac"]
-    scale = bac / total_target if total_target > 0 else 1.0
-    ev = round(total_ev_raw * scale, 2)
-    pv = round(pv_raw * scale, 2)
+    ev_scale = bac / total_target if total_target > 0 else 1.0
+    pv_scale = bac / total_bl_target if total_bl_target > 0 else 1.0
+    ev = round(total_ev_raw * ev_scale, 2)
+    pv = round(pv_raw * pv_scale, 2)
     ac = excel_row["actualCost"]
     spi = round(ev / pv, 3) if pv > 0 else 1.0
     cpi = round(ev / ac, 3) if ac > 0 else 1.0
@@ -697,10 +747,11 @@ def parse_pmxml_zip(path, excel_row):
         pe = sum(t["cost"] * (t["pct"] / 100.0) for t in ptasks)
         ppv = 0.0
         for t in ptasks:
-            if t["ps"] and t["pf"] and t["cost"] > 0 and t["ps"] <= data_date:
-                span = max(1, (t["pf"] - t["ps"]).days)
-                frac = min(1.0, max(0.0, (data_date - t["ps"]).days / span)) if t["pf"] > t["ps"] else 1.0
-                ppv += t["cost"] * frac
+            bt = bl_by_code.get(t["code"], t)
+            if bt["ps"] and bt["pf"] and bt["cost"] > 0 and bt["ps"] <= data_date:
+                span = max(1, (bt["pf"] - bt["ps"]).days)
+                frac = min(1.0, max(0.0, (data_date - bt["ps"]).days / span)) if bt["pf"] > bt["ps"] else 1.0
+                ppv += bt["cost"] * frac
         actual_pct = round((pe / pb) * 100.0, 2) if pb > 0 else round(sum(t["pct"] for t in ptasks) / len(ptasks), 2)
         planned_pct = round((ppv / pb) * 100.0, 2) if pb > 0 else 0.0
         wbs_summary.append({
@@ -711,8 +762,8 @@ def parse_pmxml_zip(path, excel_row):
             "depth": 1,
             "plannedPct": planned_pct,
             "actualPct": actual_pct,
-            "budget": round(pb * scale, 2),
-            "earned": round(pe * scale, 2),
+            "budget": round(pb * ev_scale, 2),
+            "earned": round(pe * ev_scale, 2),
             "activityCount": len(ptasks),
             "criticalCount": sum(1 for t in ptasks if t["is_crit"]),
         })
@@ -726,7 +777,7 @@ def parse_pmxml_zip(path, excel_row):
             continue
         seen_codes.add(m["code"])
         selected_miles.append(m)
-        if len(selected_miles) >= 35:
+        if len(selected_miles) >= 45:
             break
 
     four_weeks = data_date + datetime.timedelta(days=28)
@@ -740,7 +791,29 @@ def parse_pmxml_zip(path, excel_row):
         )
     ]
     lookahead_or_crit.sort(key=lambda t: (0 if t["status"] == "TK_Active" else 1, t["float_days"], t["ps"] or datetime.date(2099, 1, 1)))
-    selected_acts = selected_miles + lookahead_or_crit[:75]
+    seen_task_ids = {m["task_id"] for m in selected_miles}
+    selected_crit = [t for t in lookahead_or_crit if t["task_id"] not in seen_task_ids][:75]
+    selected_acts = (selected_miles + selected_crit)[:120]
+
+    fb_counts = {"<-150d": 0, "-150 to -60d": 0, "-60 to 0d": 0, "1 to 30d": 0, ">30d": 0, "Completed": 0}
+    for t in tasks:
+        if t["status"] == "TK_Complete":
+            fb_counts["Completed"] += 1
+        elif t["float_days"] < -150:
+            fb_counts["<-150d"] += 1
+        elif t["float_days"] < -60:
+            fb_counts["-150 to -60d"] += 1
+        elif t["float_days"] <= 0:
+            fb_counts["-60 to 0d"] += 1
+        elif t["float_days"] <= 30:
+            fb_counts["1 to 30d"] += 1
+        else:
+            fb_counts[">30d"] += 1
+    float_buckets = [
+        {"bucket": k, "count": fb_counts[k]}
+        for k in ["<-150d", "-150 to -60d", "-60 to 0d", "1 to 30d", ">30d", "Completed"]
+    ]
+    p6_actual_cost = round(sum(v["actual"] for v in ra_by_act.values()), 2)
 
     activities_out = []
     for a in selected_acts:
@@ -759,8 +832,8 @@ def parse_pmxml_zip(path, excel_row):
             "actualFinish": iso_d(a["ae"]),
             "remainDurationDays": a["rem_days"],
             "totalFloatDays": a["float_days"],
-            "targetCost": round(a["cost"] * scale, 2),
-            "remainCost": round(a["remain_cost"] * scale, 2),
+            "targetCost": round(a["cost"] * ev_scale, 2),
+            "remainCost": round(a["remain_cost"] * ev_scale, 2),
             "isCritical": a["is_crit"],
             "isMilestone": a["is_mile"] or cat in ("TCC", "PAC", "FAC"),
             "milestoneCategory": cat,
@@ -773,10 +846,9 @@ def parse_pmxml_zip(path, excel_row):
         mb = sum(t["cost"] for t in matched)
         return round(sum(t["cost"] * (t["pct"] / 100.0) for t in matched) / mb * 100.0, 1) if mb > 0 else round(sum(t["pct"] for t in matched) / len(matched), 1)
 
-    scurve_b1 = build_scurve(tasks, data_date, bac, ac, scale_to_budget=True)
-    scurve_b2 = [{**pt, "baselineLabel": "Secondary (B2)", "pv": round(pt["pv"] * 1.05, 2)} for pt in scurve_b1]
-    for pt in scurve_b1:
-        pt["baselineLabel"] = "Primary (B1)"
+    b1_label = f"Primary ({bl_meta.get('Id', 'B1')})"
+    scurve_b1 = build_scurve(pv_source, tasks, data_date, bac, ac, b1_label)
+    scurve_b2 = build_scurve(tasks, tasks, data_date, bac, ac, "Secondary (B2)")
 
     return {
         "p6ProjId": proj_meta.get("Id", ""),
@@ -788,6 +860,8 @@ def parse_pmxml_zip(path, excel_row):
         "forecastFinish": iso_d(forecast_finish),
         "earnedValue": ev,
         "plannedValue": pv,
+        "p6ActualCost": p6_actual_cost,
+        "floatBuckets": float_buckets,
         "overallProgressPct": round((ev / bac) * 100.0, 2) if bac > 0 else excel_row["overallProgressPct"],
         "plannedProgressPct": round((pv / bac) * 100.0, 2) if bac > 0 else 0.0,
         "spi": spi,
@@ -808,7 +882,7 @@ def parse_pmxml_zip(path, excel_row):
         "facDate": iso_d(forecast_finish),
         "baselines": [
             {
-                "label": f"Primary ({bl_meta.get('Id', 'B1')})",
+                "label": b1_label,
                 "p6BaseProjId": bl_meta.get("ObjectId", "22476"),
                 "dataDate": iso_d(parse_date(bl_meta.get("DataDate")) or plan_start),
                 "planStart": iso_d(parse_date(bl_meta.get("PlannedStartDate")) or plan_start),
@@ -822,7 +896,7 @@ def parse_pmxml_zip(path, excel_row):
                 "dataDate": iso_d(data_date),
                 "planStart": iso_d(plan_start),
                 "finishDate": iso_d(forecast_finish),
-                "totalBudget": excel_row["projectValue"],
+                "totalBudget": bac,
                 "isPrimary": False,
             },
         ],
@@ -874,10 +948,8 @@ def main():
                 **p6,
             })
         else:
-            # Excel-only honest baseline metrics (no fabricated P6 activities)
             bac = r["budgetBac"]
             ev = round(bac * (r["overallProgressPct"] / 100.0), 2)
-            # Estimate PV slightly ahead of EV for projects reporting negative float
             pv_pct = min(100.0, round(r["overallProgressPct"] + abs(r["floatTotal"]) * 0.04, 2))
             pv = round(bac * (pv_pct / 100.0), 2)
             spi = round(ev / pv, 3) if pv > 0 else 1.0
@@ -899,6 +971,8 @@ def main():
                 "forecastFinish": "2027-11-30",
                 "earnedValue": ev,
                 "plannedValue": pv,
+                "p6ActualCost": 0.0,
+                "floatBuckets": [],
                 "plannedProgressPct": pv_pct,
                 "spi": spi,
                 "cpi": cpi,
@@ -924,6 +998,16 @@ def main():
                 "rawTaskCount": 0,
             })
 
+    order_priority = {
+        "4400022064": 0,
+        "4400022580": 1,
+        "4400022640": 2,
+        "400044092": 3,
+        "4400021356": 4,
+        "4400021719": 5,
+    }
+    projects_out.sort(key=lambda item: order_priority.get(item["contractNo"], 99))
+
     out = {
         "generatedAt": datetime.datetime.now().isoformat(),
         "reportDate": "2026-04-30",
@@ -936,7 +1020,7 @@ def main():
 
     print(f"Wrote {OUT_PATH} ({os.path.getsize(OUT_PATH):,} bytes)")
     for p in projects_out:
-        print(f"  {p['contractNo']} | {p['name']:<12} | hasP6={str(p['hasP6Schedule']):<5} | SPI={p['spi']:<5} | CPI={p['cpi']:<5} | acts={p['totalActivities']} | wbs={len(p['wbsNodes'])} | scurve={len(p['sCurvePoints'])}")
+        print(f"  {p['contractNo']} | {p['name']:<12} | hasP6={str(p['hasP6Schedule']):<5} | PV={p['plannedValue']:>13,.2f} | EV={p['earnedValue']:>13,.2f} | SPI={p['spi']:<5} | CPI={p['cpi']:<5}")
 
 
 if __name__ == "__main__":

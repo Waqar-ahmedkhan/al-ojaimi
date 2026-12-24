@@ -1,36 +1,65 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Al-Ojaimi DMM-Branch P6 Control Dashboard
 
-## Getting Started
+Executive Primavera P6 schedule control, site delivery tracking, earned value (EVM) cost control, and commercial reporting dashboard built with **Next.js 16 (App Router + Turbopack)**, **Prisma**, **PostgreSQL**, **Tailwind CSS v4**, and **Recharts**.
 
-First, run the development server:
+## Workspace Modules
+
+1. **Overview (`/`)** — Sparkline KPIs, 4-stage EPC delivery pipeline, S-Curve (`Monthly | Weekly`, `Budget | Contract`), and 40-tick completion gauge.
+2. **Schedule & Delays (`/schedule`)** — Delays & Float (`Float | Trend`, Schedule Health arc, 3×2 Delayed Areas grid, sortable task table), Lookahead & Tasks (`Table | Timeline`), and Milestones (`Start → FAT → TCC → PAC → FAC`, burn-up trajectory, tracker).
+3. **Site & Delivery (`/delivery`)** — Above-the-fold tabs for Engineering, Materials & FAT, Outage & Testing, and WBS Breakdown with clickable KPI filters and `Delivery Readiness` arc gauge.
+4. **Budget & Cash (`/finance`)** — Segmented budget bar, EVM reconciliation, contractual handover dates, `Unbilled Earned (EV − Invoiced)`, and monthly cost histogram.
+5. **Updates & Reports (`/updates`)** — 3-channel data ingestion (`.xer`/`.xml`/`.zip`, `.xlsx`/`.csv`, connectors), Manager Notes & Risks register, and print-ready Executive Brief with CSV/XLSX exports.
+
+## Security
+
+- HMAC-SHA256 session cookie verification in `src/proxy.ts` (Web Crypto)
+- DB-backed `requireAuth()` and `PROJECT_DIRECTOR` project-scoping across all API routes
+- Per-IP/username login rate limiting (`429` on brute force) and safe redirect validation
+- Security headers (`X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Strict-Transport-Security`)
+- Export filename sanitization, CSV formula injection neutralization, and `25 MB` upload size limit
+
+## Local Setup
 
 ```bash
+npm install
+cp .env.example .env
+# Set DATABASE_URL (PostgreSQL) and AUTH_SECRET (openssl rand -hex 32)
+npx prisma generate
+npx prisma db push
+npm run db:seed
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Deploy to Vercel
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+> Set the GitHub repository to **Private** before pushing if it contains live contract figures or seed data.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+1. Import `Waqar-ahmedkhan/al-ojaimi` on [vercel.com/new](https://vercel.com/new).
+2. Add **Neon (Serverless Postgres)** from Vercel **Storage** (automatically sets `DATABASE_URL`).
+3. Set `AUTH_SECRET` in **Settings → Environment Variables** (`openssl rand -hex 32`).
+4. Deploy.
+5. Push the schema and seed once against production:
 
-## Learn More
+```bash
+DATABASE_URL="postgresql://..." npx prisma db push
+DATABASE_URL="postgresql://..." npm run db:seed
+```
 
-To learn more about Next.js, take a look at the following resources:
+### Vercel CLI (Optional Preview / Prod Deploys)
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+npm i -g vercel
+vercel login
+vercel link
+vercel env pull .env.local
+vercel          # Preview / Development deployment
+vercel --prod   # Production deployment
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Scripts
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- `npm run dev` — Start local dev server
+- `npm run build` — Generate Prisma client and build Next.js production bundle
+- `npm run db:push` — Push Prisma schema to configured PostgreSQL database
+- `npm run db:seed` — Seed initial portfolio, schedules, users, and sample registers
+- `npx playwright test` — Run end-to-end Playwright test suite
