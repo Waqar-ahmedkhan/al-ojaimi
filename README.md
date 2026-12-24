@@ -30,31 +30,38 @@ npm run db:seed
 npm run dev
 ```
 
-## Deploy to Vercel
+## Deploy to Vercel + Neon PostgreSQL
 
-> Set the GitHub repository to **Private** before pushing if it contains live contract figures or seed data.
+> The GitHub repository `Waqar-ahmedkhan/al-ojaimi` is configured as **Private** to protect contract figures and seed data.
+
+### Option 1: One-Command Terminal Deploy (Recommended)
+
+```bash
+npm run deploy:vercel
+```
+
+`scripts/deploy-vercel.sh` handles everything in order:
+1. Logs into Vercel (if your session expired).
+2. Links this folder as a Vercel project.
+3. Provisions **Neon PostgreSQL** via `vercel integration add neon` (if `DATABASE_URL` is missing), setting both `DATABASE_URL` (pooled) and `DATABASE_URL_UNPOOLED` (direct).
+4. Generates and uploads `AUTH_SECRET` to Production (if missing).
+5. Runs `npx prisma db push --skip-generate` and seeds **only** if the database is empty (`project.count() === 0`).
+6. Runs `vercel deploy --prod` and prints your live production URL.
+
+### Option 2: Vercel Dashboard
 
 1. Import `Waqar-ahmedkhan/al-ojaimi` on [vercel.com/new](https://vercel.com/new).
-2. Add **Neon (Serverless Postgres)** from Vercel **Storage** (automatically sets `DATABASE_URL`).
+2. Add **Neon (Serverless Postgres)** from Vercel **Storage** (automatically sets `DATABASE_URL` and `DATABASE_URL_UNPOOLED`).
 3. Set `AUTH_SECRET` in **Settings → Environment Variables** (`openssl rand -hex 32`).
 4. Deploy.
 5. Push the schema and seed once against production:
 
 ```bash
-DATABASE_URL="postgresql://..." npx prisma db push
-DATABASE_URL="postgresql://..." npm run db:seed
+DATABASE_URL="postgresql://...pooler..." DATABASE_URL_UNPOOLED="postgresql://..." npx prisma db push
+DATABASE_URL="postgresql://...pooler..." DATABASE_URL_UNPOOLED="postgresql://..." npm run db:seed
 ```
 
-### Vercel CLI (Optional Preview / Prod Deploys)
-
-```bash
-npm i -g vercel
-vercel login
-vercel link
-vercel env pull .env.local
-vercel          # Preview / Development deployment
-vercel --prod   # Production deployment
-```
+> **Note:** Vercel Serverless Functions enforce a **4.5 MB** request body limit. Compress large Primavera P6 `.xml`/`.xer` schedules into `.zip` archives before uploading in production — the importer extracts them automatically.
 
 ## Scripts
 
@@ -62,4 +69,5 @@ vercel --prod   # Production deployment
 - `npm run build` — Generate Prisma client and build Next.js production bundle
 - `npm run db:push` — Push Prisma schema to configured PostgreSQL database
 - `npm run db:seed` — Seed initial portfolio, schedules, users, and sample registers
+- `npm run deploy:vercel` — One-command Vercel + Neon Postgres provisioning & production deploy
 - `npx playwright test` — Run end-to-end Playwright test suite

@@ -4,6 +4,7 @@ import { parseUploadedFile, UploadValidationError } from "@/lib/p6-parser";
 import { requireAuth } from "@/lib/api-guard";
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   const auth = await requireAuth(req, ["ADMIN", "PROJECT_DIRECTOR"]);

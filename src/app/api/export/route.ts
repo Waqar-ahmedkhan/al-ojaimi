@@ -4,6 +4,8 @@ import { prisma } from "@/lib/prisma";
 import { logAudit } from "@/lib/audit";
 import { hasProjectAccess, requireAuth } from "@/lib/api-guard";
 
+export const maxDuration = 60;
+
 function neutralizeFormula(s: string): string {
   if (/^[=+@\t\r]/.test(s) || /^-[^\d.\s]/.test(s)) {
     return `'${s}`;

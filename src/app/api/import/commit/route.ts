@@ -5,6 +5,8 @@ import { requireAuth } from "@/lib/api-guard";
 import { computeRagStatus } from "@/lib/evm";
 import type { ParsedUploadResult } from "@/lib/p6-parser";
 
+export const maxDuration = 60;
+
 export async function POST(req: NextRequest) {
   try {
     const auth = await requireAuth(req, ["ADMIN", "PROJECT_DIRECTOR"]);
